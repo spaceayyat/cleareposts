@@ -35,6 +35,9 @@ class MainActivity : android.app.Activity() {
             "3. Press Start. Keep the screen on and don't touch the phone.", 14f))
 
         root.addView(btn("1. Enable accessibility service") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+        root.addView(btn("If blocked: open App info (⋮ → Allow restricted settings)") {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName")))
+        })
         root.addView(btn("3. Start clearing") {
             saveLabels()
             if (RepostCleanerService.instance == null) Controller.update("Enable the accessibility service first")
