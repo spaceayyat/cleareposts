@@ -137,7 +137,10 @@ class RepostCleanerService : AccessibilityService() {
                         completeRemoval(signature)
                     } else speed.poll
                 } else if (waited() > speed.actionWait) {
-                    completeRemoval(signature)
+                    // TikTok should now expose the normal Repost action if removal worked.
+                    // If the old repost action is still present, do not count a false success.
+                    if (findRepostAction(root)) retryCurrentVideo(signature, "Repost is still active")
+                    else completeRemoval(signature)
                 } else speed.poll
             }
             Step.WAIT_NEXT -> {
@@ -147,8 +150,13 @@ class RepostCleanerService : AccessibilityService() {
                     unchangedSwipes++
                     Controller.update("Waiting for the next video ($unchangedSwipes/3)")
                     if (unchangedSwipes >= 3) {
-                        Controller.stop("No new video detected. " + Controller.removed + " repost actions completed; " + Controller.skipped + " skipped.")
-                        return 0L
+                        // A repeated frame is not a reason to kill the whole run.
+                        // Give TikTok another chance to load, then continue scanning.
+                        Controller.update("Feed hasn't changed — nudging to next video")
+                        handler.postDelayed({ swipeNext() }, 300L)
+                        unchangedSwipes = 0
+                        go(Step.FIND_SHARE)
+                        return speed.settle
                     }
                 } else if (signature != null && signature != previous) unchangedSwipes = 0
                 go(Step.FIND_SHARE)
@@ -170,10 +178,25 @@ class RepostCleanerService : AccessibilityService() {
         if (current == Step.FIND_REMOVE || current == Step.APPLY_REMOVE) {
             performGlobalAction(GLOBAL_ACTION_BACK)
         }
+        return retryCurrentVideo(signature, reason)
+    }
+
+    /**
+     * Retry the current feed item before advancing. The failed attempt has not swiped
+     * away from this video yet, so reopening Share is safer than blindly swiping down
+     * (which could land on a different video and cause an accidental action).
+     */
+    private fun retryCurrentVideo(signature: String?, reason: String): Long {
+        if (retryCount < 2) {
+            retryCount++
+            go(Step.FIND_SHARE)
+            Controller.update("$reason — retrying this video ($retryCount/2)")
+            return speed.settle
+        }
         Controller.skipped++
         Controller.processed++
         retryCount = 0
-        Controller.update("$reason — skipping this video")
+        Controller.update("$reason — skipped after 2 retries")
         scheduleNext(signature)
         return speed.settle
     }
