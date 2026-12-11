@@ -121,7 +121,6 @@ class RepostCleanerService : AccessibilityService() {
                     } else if (waited() > 700L) finishUnverified(signature, "Remove repost couldn't be activated")
                     else speed.poll
                 } else if (waited() > speed.menuTimeout) {
-                    performGlobalAction(GLOBAL_ACTION_BACK)
                     finishUnverified(signature, "Remove repost wasn't available")
                 } else speed.poll
             }
@@ -211,6 +210,9 @@ class RepostCleanerService : AccessibilityService() {
     }
 
     private fun finishUnverified(signature: String?, reason: String): Long {
+        if (current == Step.FIND_REMOVE || current == Step.VERIFY_ACTION || current == Step.VERIFY_RESULT) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
         Controller.skipped++
         Controller.processed++
         retryCount = 0
