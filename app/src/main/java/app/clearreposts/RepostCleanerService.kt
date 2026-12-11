@@ -167,7 +167,9 @@ class RepostCleanerService : AccessibilityService() {
     }
 
     private fun closeMenuAndAdvance(signature: String?, reason: String): Long {
-        performGlobalAction(GLOBAL_ACTION_BACK)
+        if (current == Step.FIND_REMOVE || current == Step.APPLY_REMOVE) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
         Controller.skipped++
         Controller.processed++
         retryCount = 0
