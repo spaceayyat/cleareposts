@@ -6,10 +6,12 @@
 ## What it does
 - Reads TikTok's visible accessibility controls to locate Share and Remove repost.
 - Supports multiple common button labels and can be tuned from Advanced detection settings.
-- Verifies removal attempts before counting them.
+- Counts a removal only after a TikTok success message or a second Share-menu check confirms the normal Repost action has returned.
+- Retries once when TikTok still exposes Remove repost; ambiguous outcomes are marked unverified, never falsely counted as removed.
+- Uses event-driven screen updates with a Turbo timing profile to reduce idle polling and waiting.
 - Keeps scanning past videos without reposts; it no longer stops after an arbitrary number of misses.
 - Uses conservative end-of-list detection when TikTok exposes enough content information.
-- Shows removed, checked and skipped counts in the app and floating stop control.
+- Shows confirmed removals, checked videos and unverified outcomes in the app and floating stop control.
 - Runs locally on your phone; it does not send screen data to a server.
 
 ## How to use
@@ -22,6 +24,8 @@
 
 ## Detection notes
 TikTok changes its labels and accessibility layout between versions, languages and devices. ClearReposts checks visible text, content descriptions and resource IDs, but some TikTok controls may not be exposed to Android accessibility. If it cannot find a control, open **Advanced detection settings** and capture the visible TikTok control tree to inspect what Android exposes.
+
+Turbo is the default speed. Fast and Safe profiles add more waiting time for slower devices. The scanner still waits for TikTok's UI to settle before interacting, so making the timing more aggressive does not mean blindly tapping through animations.
 
 End-of-list detection is intentionally cautious. If TikTok exposes meaningful changing content, repeated unchanged swipes can indicate the end. If it exposes no unique content, the app keeps going until you cancel rather than guessing that it is finished. For that reason, stay nearby while it runs and use the floating stop control if the viewer behaves unexpectedly.
 
