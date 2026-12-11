@@ -6,28 +6,39 @@ import android.content.Context
 object Controller {
     @Volatile var running = false
     @Volatile var removed = 0
-    @Volatile var status = "Idle"
+    @Volatile var status = "Ready"
     @Volatile var dump = ""
     @Volatile var listener: (() -> Unit)? = null
 
-    fun start() { removed = 0; running = true; status = "Running…"; listener?.invoke(); RepostCleanerService.instance?.kick() }
-    fun stop(reason: String = "Stopped") { running = false; status = reason; listener?.invoke() }
-    fun update(s: String) { status = s; listener?.invoke() }
+    fun start() { removed = 0; running = true; update("Starting…"); RepostCleanerService.instance?.kick() }
+    fun stop(reason: String = "Stopped") { running = false; update(reason); RepostCleanerService.instance?.halt() }
+    fun update(s: String) { status = s; listener?.invoke(); RepostCleanerService.instance?.refreshOverlay() }
 }
 
-/** User-editable label lists (comma separated, lowercase match). */
+/**
+ * How long to wait for TikTok. These are upper limits for finding buttons
+ * (the service moves on as soon as it sees them), plus a pause after each swipe.
+ */
+enum class Speed(val label: String, val poll: Long, val sheetTimeout: Long, val settle: Long) {
+    SAFE("Safe", 150, 2000, 900),
+    FAST("Fast", 60, 1200, 450),
+    TURBO("Turbo", 40, 800, 280)
+}
+
+/** Saved settings. Label lists are comma separated and matched in lowercase. */
 object Prefs {
     private const val FILE = "labels"
     const val DEF_REMOVE = "remove repost,undo repost"
     const val DEF_SHARE = "share video,share"
 
+    private fun p(c: Context) = c.getSharedPreferences(FILE, 0)
+
     fun get(c: Context, key: String, def: String): List<String> =
-        c.getSharedPreferences(FILE, 0).getString(key, def)!!
-            .split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        raw(c, key, def).split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
 
-    fun raw(c: Context, key: String, def: String): String =
-        c.getSharedPreferences(FILE, 0).getString(key, def)!!
+    fun raw(c: Context, key: String, def: String): String = p(c).getString(key, def)!!
 
-    fun set(c: Context, key: String, value: String) =
-        c.getSharedPreferences(FILE, 0).edit().putString(key, value).apply()
+    fun set(c: Context, key: String, value: String) = p(c).edit().putString(key, value).apply()
+
+    fun speed(c: Context): Speed = Speed.values().firstOrNull { it.name == raw(c, "speed", "") } ?: Speed.FAST
 }
