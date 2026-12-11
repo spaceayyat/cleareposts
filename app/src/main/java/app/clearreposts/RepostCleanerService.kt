@@ -8,23 +8,28 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
-import java.util.ArrayDeque
-import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-/** Fast, sequential scanner: open Share, tap Remove repost, confirm if prompted, then advance. */
+/**
+ * Event-driven scanner. Accessibility events (main thread) only queue one debounced evaluation on a dedicated
+ * engine thread. Decisions live in ScanMachine, observation in Detector; this class performs the chosen action.
+ */
 class RepostCleanerService : AccessibilityService() {
-    companion object { @Volatile var instance: RepostCleanerService? = null }
-    private enum class Step { FIND_SHARE, FIND_REMOVE, APPLY_REMOVE, WAIT_NEXT }
-    private enum class Target { SHARE, REMOVE }
+    companion object {
+        @Volatile var instance: RepostCleanerService? = null
+        private const val TAG = "ClearReposts"
+    }
 
-    private val handler = Handler(Looper.getMainLooper())
     private val tiktok = setOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
     private val shareTerms = listOf("share", "share video", "send to", "partager", "compartir", "teilen", "condividi", "chia sẻ", "مشاركة", "分享", "共有")
     private val removeTerms = listOf("remove repost", "undo repost", "unrepost", "remove reposting", "supprimer le repost", "annuler le repost", "retirer le repost", "eliminar republicación", "quitar repost", "repost entfernen", "repost kaldır", "إزالة إعادة النشر", "إلغاء إعادة النشر", "إزالة إعادة نشر")
@@ -32,293 +37,138 @@ class RepostCleanerService : AccessibilityService() {
     private val successTerms = listOf("you removed a repost", "repost removed", "removed repost", "you removed this repost", "repost was removed", "vous avez supprimé le repost", "repost supprimé", "eliminaste la republicación", "repost eliminado", "تمت إزالة إعادة النشر", "لقد أزلت إعادة النشر")
     private val chromeTerms = setOf("share", "like", "comment", "comments", "save", "favorite", "follow", "following", "for you", "home", "profile", "inbox", "discover", "مشاركة", "إعجاب", "تعليق", "حفظ", "متابعة", "الرئيسية", "الملف الشخصي")
 
-    private val tick = object : Runnable {
-        override fun run() {
-            if (!Controller.running) return
-            val delay = try { step() } catch (_: Exception) {
-                Controller.update("Screen changed unexpectedly — recovering")
-                250L
-            }
-            if (Controller.running) handler.postDelayed(this, delay.coerceAtLeast(25L))
-        }
-    }
 
-    private var current = Step.FIND_SHARE
-    private var since = 0L
-    private var speed = Speed.TURBO
-    private var removeLabels = emptyList<String>()
-    private var shareLabels = emptyList<String>()
+    private val confirmPhrases = listOf("are you sure", "confirm removal", "remove repost?", "confirm repost removal")
+    private val confirmButtons = setOf("confirm", "yes", "remove", "supprimer", "إزالة", "حذف").map(Text::normalize).toSet()
+
+    private val main = Handler(Looper.getMainLooper())
+    private val thread = HandlerThread("clearreposts-engine").apply { start() }
+    private val handler = Handler(thread.looper)   // engine thread
+
+    private var machine: ScanMachine? = null
+    private var detector: Detector? = null
+    private val pending = AtomicBoolean(false)
+    private val evTotal = AtomicLong()
+    private val evUnneeded = AtomicLong()
+    @Volatile private var successAt = 0L
+    @Volatile private var successNorm = emptyList<String>()
+    private var tapAt = 0L
+    private var videoWindowId = -1
     private var overlay: TextView? = null
-    private var beforeSwipeSignature: String? = null
-    private var unchangedSwipes = 0
-    private var retryCount = 0
-    private var confirmationHandled = false
-    private var lastPackage = ""
+    private var lastMessage = ""
+    private var lastProcessed = -1
+    private var cfg = EngineConfig.of(Speed.TURBO)
+    private val evalRunnable = Runnable { evaluate() }
 
     fun kick() {
-        speed = Prefs.speed(this)
-        removeLabels = Prefs.get(this, "remove", Prefs.DEF_REMOVE)
-        shareLabels = Prefs.get(this, "share", Prefs.DEF_SHARE)
-        unchangedSwipes = 0
-        retryCount = 0
-        confirmationHandled = false
-        beforeSwipeSignature = null
-        lastPackage = ""
-        handler.removeCallbacksAndMessages(null)
-        go(Step.FIND_SHARE)
-        showOverlay()
-        Controller.update("Turbo scanner starting…")
-        handler.postDelayed(tick, 350L)
+        handler.post {
+            val speed = Prefs.speed(this)
+            cfg = EngineConfig.of(speed)
+            val removeLabels = Prefs.get(this, "remove", Prefs.DEF_REMOVE)
+            val shareLabels = Prefs.get(this, "share", Prefs.DEF_SHARE)
+            successNorm = successTerms.map(Text::normalize)
+            detector = Detector(
+                LabelSet(shareLabels + shareTerms), LabelSet(removeLabels + removeTerms), LabelSet(repostTerms),
+                confirmPhrases, confirmButtons, chromeTerms.map(Text::normalize).toSet()
+            )
+            videoWindowId = -1; tapAt = 0L; successAt = 0L; lastMessage = ""; lastProcessed = -1
+            evTotal.set(0); evUnneeded.set(0)
+            machine = ScanMachine(cfg) { SystemClock.elapsedRealtime() }
+            handler.removeCallbacks(evalRunnable)
+            handler.postDelayed(evalRunnable, 300L)
+            Controller.update("Turbo scanner starting…")
+        }
+        main.post { showOverlay() }
     }
 
     fun halt() {
         handler.removeCallbacksAndMessages(null)
-        hideOverlay()
+        main.post { hideOverlay() }
     }
 
-    private fun go(step: Step) { current = step; since = SystemClock.uptimeMillis() }
-    private fun waited(): Long = SystemClock.uptimeMillis() - since
+    // ---- engine thread ----
 
-    private fun step(): Long {
+    private fun scheduleNext(ms: Long) {
+        if (pending.get()) return                 // an event already queued a sooner evaluation
+        handler.removeCallbacks(evalRunnable)
+        handler.postDelayed(evalRunnable, ms.coerceAtLeast(5L))
+    }
+
+    private fun evaluate() {
+        pending.set(false)
+        val m = machine ?: return
+        val d = detector ?: return
+        if (!Controller.running || m.state == ScanMachine.State.DONE) return
+        val t = SystemClock.elapsedRealtime()
+        if (m.idleUntil > t) { scheduleNext(m.idleUntil - t); return }   // pure waiting: no tree access
+
         val root = rootInActiveWindow
         if (root == null || root.packageName?.toString()?.let { it in tiktok } != true) {
-            if (Controller.status != "Waiting for TikTok…") Controller.update("Waiting for TikTok…")
-            return 250L
+            m.onNotInTikTok(); setMessage("Waiting for TikTok…"); scheduleNext(250L); return
         }
-        val packageName = root.packageName?.toString().orEmpty()
-        if (packageName != lastPackage) {
-            lastPackage = packageName
-            Controller.update("TikTok connected — turbo scanning")
+        val before = m.state
+        val toast = tapAt > 0L && successAt > tapAt
+        val t0 = System.nanoTime()
+        val obs = d.observe(root, m.wants(), videoWindowId, toast)
+        m.stats.addDetect(System.nanoTime() - t0)
+
+        val action = m.onObservation(obs)
+        var failed = false
+        when (action) {
+            Action.ClickShare -> if (click(d.shareNode)) videoWindowId = d.lastWindowId else failed = true
+            Action.ClickRemove -> if (click(d.removeNode)) tapAt = SystemClock.elapsedRealtime() else failed = true
+            Action.ClickConfirm -> if (click(d.confirmNode)) tapAt = SystemClock.elapsedRealtime() else failed = true
+            Action.Back -> performGlobalAction(GLOBAL_ACTION_BACK)
+            Action.Swipe -> { videoWindowId = -1; tapAt = 0L; handler.postDelayed({ swipeNext() }, cfg.swipeDelay) }
+            is Action.Stop -> { finish(m, action.reason); return }
+            Action.None -> {}
         }
-        val signature = contentSignature(root)
+        if (failed) m.onActionFailed()
+        if (m.state != before) Log.d(TAG, "video ${m.videoIndex}: $before -> ${m.state} (${action::class.simpleName})")
+        publish(m)
+        val quick = failed || m.state != before || action != Action.None
+        scheduleNext(if (quick) cfg.eventDebounce else m.nextCheckMs())
+    }
 
-        return when (current) {
-            Step.FIND_SHARE -> {
-                val share = findTarget(root, shareLabels.ifEmpty { shareTerms }, Target.SHARE)
-                if (share != null) {
-                    if (clickNode(share)) {
-                        go(Step.FIND_REMOVE)
-                        Controller.update("Share opened")
-                        speed.poll
-                    } else skipAndAdvance(signature, "Couldn't tap Share")
-                } else if (waited() > speed.shareTimeout) {
-                    skipAndAdvance(signature, "Share control not found")
-                } else speed.poll
-            }
-            Step.FIND_REMOVE -> {
-                val remove = findTarget(root, removeLabels.ifEmpty { removeTerms }, Target.REMOVE)
-                if (remove != null) {
-                    if (clickNode(remove)) {
-                        confirmationHandled = false
-                        go(Step.APPLY_REMOVE)
-                        Controller.update("Remove repost tapped")
-                        speed.poll
-                    } else if (waited() > 350L) {
-                        closeMenuAndAdvance(signature, "Couldn't activate Remove repost")
-                    } else speed.poll
-                } else if (waited() > speed.menuTimeout) {
-                    closeMenuAndAdvance(signature, "Remove repost wasn't found")
-                } else speed.poll
-            }
-            Step.APPLY_REMOVE -> {
-                if (hasConfirmation(root)) {
-                    if (!confirmationHandled) {
-                        val confirm = findConfirmation(root)
-                        if (confirm != null && clickNode(confirm)) {
-                            confirmationHandled = true
-                            go(Step.APPLY_REMOVE)
-                            Controller.update("Removal confirmed — moving on")
-                            return speed.poll
-                        }
-                        if (waited() > speed.verifyTimeout) {
-                            closeMenuAndAdvance(signature, "Couldn't activate the confirmation")
-                        } else speed.poll
-                    } else if (waited() > 220L) {
-                        completeRemoval(signature)
-                    } else speed.poll
-                } else if (waited() > speed.actionWait) {
-                    // TikTok should now expose the normal Repost action if removal worked.
-                    // If the old repost action is still present, do not count a false success.
-                    if (findRepostAction(root)) retryCurrentVideo(signature, "Repost is still active")
-                    else completeRemoval(signature)
-                } else speed.poll
-            }
-            Step.WAIT_NEXT -> {
-                if (waited() < speed.settle) return speed.poll
-                val previous = beforeSwipeSignature
-                if (previous != null && signature != null && previous == signature) {
-                    unchangedSwipes++
-                    Controller.update("Waiting for the next video ($unchangedSwipes/3)")
-                    if (unchangedSwipes >= 3) {
-                        // A repeated frame is not a reason to kill the whole run.
-                        // Give TikTok another chance to load, then continue scanning.
-                        Controller.update("Feed hasn't changed — nudging to next video")
-                        handler.postDelayed({ swipeNext() }, 300L)
-                        unchangedSwipes = 0
-                        go(Step.FIND_SHARE)
-                        return speed.settle
-                    }
-                } else if (signature != null && signature != previous) unchangedSwipes = 0
-                go(Step.FIND_SHARE)
-                speed.poll
-            }
+    private fun publish(m: ScanMachine) {
+        Controller.removed = m.removed
+        Controller.skipped = m.skipped
+        if (m.processed != lastProcessed) {
+            lastProcessed = m.processed
+            Controller.processed = m.processed
+            syncStats(m)
+            Controller.perf = m.stats.summary(SystemClock.elapsedRealtime())
         }
+        setMessage(m.message)
     }
 
-    private fun completeRemoval(signature: String?): Long {
-        Controller.removed++
-        Controller.processed++
-        retryCount = 0
-        Controller.update("Repost action completed — next video")
-        scheduleNext(signature)
-        return speed.settle
+    private fun syncStats(m: ScanMachine) { m.stats.eventsTotal = evTotal.get(); m.stats.eventsUnneeded = evUnneeded.get() }
+
+    private fun setMessage(s: String) { if (s != lastMessage) { lastMessage = s; Controller.update(s) } }
+
+    private fun finish(m: ScanMachine, reason: String) {
+        publish(m); syncStats(m)
+        val summary = m.stats.summary(SystemClock.elapsedRealtime())
+        Controller.perf = summary
+        Log.i(TAG, "$reason\n$summary")
+        Controller.stop(reason)
     }
 
-    private fun closeMenuAndAdvance(signature: String?, reason: String): Long {
-        if (current == Step.FIND_REMOVE || current == Step.APPLY_REMOVE) {
-            performGlobalAction(GLOBAL_ACTION_BACK)
-        }
-        return retryCurrentVideo(signature, reason)
-    }
-
-    /**
-     * Retry the current feed item before advancing. The failed attempt has not swiped
-     * away from this video yet, so reopening Share is safer than blindly swiping down
-     * (which could land on a different video and cause an accidental action).
-     */
-    private fun retryCurrentVideo(signature: String?, reason: String): Long {
-        if (retryCount < 2) {
-            retryCount++
-            go(Step.FIND_SHARE)
-            Controller.update("$reason — retrying this video ($retryCount/2)")
-            return speed.settle
-        }
-        Controller.skipped++
-        Controller.processed++
-        retryCount = 0
-        Controller.update("$reason — skipped after 2 retries")
-        scheduleNext(signature)
-        return speed.settle
-    }
-
-    private fun skipAndAdvance(signature: String?, reason: String): Long =
-        closeMenuAndAdvance(signature, reason)
-
-    private fun scheduleNext(signature: String?) {
-        beforeSwipeSignature = signature
-        go(Step.WAIT_NEXT)
-        handler.postDelayed({ swipeNext() }, 180L)
-    }
-
-    private fun findTarget(root: AccessibilityNodeInfo, customLabels: List<String>, target: Target): AccessibilityNodeInfo? {
-        val labels = (customLabels + if (target == Target.SHARE) shareTerms else removeTerms)
-            .map(::normalize).filter { it.isNotBlank() }.distinct()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            if (node.isVisibleToUser) {
-                val text = normalize(node.text?.toString().orEmpty())
-                val desc = normalize(node.contentDescription?.toString().orEmpty())
-                val id = normalize(node.viewIdResourceName.orEmpty())
-                val labelMatch = labels.any { term ->
-                    text == term || desc == term || desc.startsWith("$term ")
-                }
-                val idMatch = when (target) {
-                    Target.SHARE -> id.contains("share")
-                    Target.REMOVE -> id.contains("remove_repost") ||
-                        (id.contains("repost") && (id.contains("remove") || id.contains("undo")))
-                }
-                if (labelMatch || idMatch) return node
-            }
-            for (i in 0 until node.childCount) node.getChild(i)?.let(queue::add)
-        }
-        return null
-    }
-
-    private fun findRepostAction(root: AccessibilityNodeInfo): Boolean {
-        val terms = repostTerms.map(::normalize)
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            if (node.isVisibleToUser) {
-                val text = normalize(node.text?.toString().orEmpty())
-                val desc = normalize(node.contentDescription?.toString().orEmpty())
-                val id = normalize(node.viewIdResourceName.orEmpty())
-                val isRemove = removeTerms.any { text.contains(normalize(it)) || desc.contains(normalize(it)) }
-                if (!isRemove && (text in terms || desc in terms ||
-                        (id.contains("repost") && !id.contains("remove") && !id.contains("undo")))) return true
-            }
-            for (i in 0 until node.childCount) node.getChild(i)?.let(queue::add)
-        }
-        return false
-    }
-
-    private fun hasSuccessMessage(root: AccessibilityNodeInfo): Boolean {
-        val all = collectText(root).map(::normalize)
-        return all.any { value -> successTerms.any { value.contains(normalize(it)) } }
-    }
-
-    private fun hasConfirmation(root: AccessibilityNodeInfo): Boolean {
-        val all = collectText(root).joinToString(" ").lowercase(Locale.ROOT)
-        return all.contains("are you sure") || all.contains("confirm removal") ||
-            all.contains("remove repost?") || all.contains("confirm repost removal")
-    }
-
-    private fun findConfirmation(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        val terms = setOf("confirm", "yes", "remove", "supprimer", "إزالة", "حذف")
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            if (node.isVisibleToUser && node.isClickable) {
-                val text = normalize(node.text?.toString().orEmpty())
-                val desc = normalize(node.contentDescription?.toString().orEmpty())
-                if (text in terms || desc in terms) return node
-            }
-            for (i in 0 until node.childCount) node.getChild(i)?.let(queue::add)
-        }
-        return null
-    }
-
-    private fun normalize(value: String): String =
-        value.lowercase(Locale.ROOT).replace(Regex("[\\\\p{Punct}\\\\s]+"), " ").trim()
-
-    private fun contentSignature(root: AccessibilityNodeInfo): String? {
-        val values = collectText(root).map(::normalize).filter { value ->
-            value.length >= 4 && value !in chromeTerms &&
-                !value.matches(Regex("[0-9., ]+")) &&
-                !shareTerms.any { normalize(it) == value } &&
-                !removeTerms.any { normalize(it) == value }
-        }.distinct().take(20)
-        return values.takeIf { it.isNotEmpty() }?.joinToString("|")
-    }
-
-    private fun collectText(root: AccessibilityNodeInfo): List<String> {
-        val out = mutableListOf<String>()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            if (node.isVisibleToUser) {
-                node.text?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
-                node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
-            }
-            for (i in 0 until node.childCount) node.getChild(i)?.let(queue::add)
-        }
-        return out
-    }
-
-    private fun clickNode(node: AccessibilityNodeInfo): Boolean {
+    /** Refuses stale nodes; clicks the node or a small clickable ancestor; coordinate tap only as a last resort. */
+    private fun click(node: AccessibilityNodeInfo?): Boolean {
+        if (node == null || !node.refresh()) return false
+        val metrics = resources.displayMetrics
+        val maxArea = 0.35 * metrics.widthPixels * metrics.heightPixels
+        val bounds = Rect()
         var candidate: AccessibilityNodeInfo? = node
         var depth = 0
-        while (candidate != null && depth < 6) {
+        while (candidate != null && depth < 4) {
+            candidate.getBoundsInScreen(bounds)
+            if (bounds.width().toLong() * bounds.height() > maxArea) break   // never click a screen-sized container
             if (candidate.isClickable && candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
             candidate = candidate.parent
             depth++
         }
-        val bounds = Rect()
         node.getBoundsInScreen(bounds)
         if (bounds.isEmpty) return false
         val path = Path().apply { moveTo(bounds.exactCenterX(), bounds.exactCenterY()) }
@@ -339,12 +189,8 @@ class RepostCleanerService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 125L)).build()
         val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                Controller.update("Next video — scanning")
-            }
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                Controller.update("Scroll interrupted — retrying scan")
-            }
+            override fun onCompleted(gestureDescription: GestureDescription?) { Controller.update("Next video — scanning") }
+            override fun onCancelled(gestureDescription: GestureDescription?) { Controller.update("Scroll interrupted — retrying scan") }
         }, handler)
         if (!accepted) Controller.update("Scroll busy — waiting for next attempt")
     }
@@ -382,10 +228,20 @@ class RepostCleanerService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.packageName?.toString()?.let { it in tiktok } == true && Controller.running) {
-            handler.removeCallbacks(tick)
-            handler.postDelayed(tick, speed.eventDebounce)
+        val m = machine
+        if (event == null || m == null || !Controller.running) return
+        evTotal.incrementAndGet()
+        if (event.packageName?.toString()?.let { it in tiktok } != true) { evUnneeded.incrementAndGet(); return }
+        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            val text = Text.normalize(event.text.joinToString(" "))
+            if (text.isNotEmpty() && successNorm.any { text.contains(it) }) successAt = SystemClock.elapsedRealtime()
         }
+        // Pure waiting (e.g. after a swipe) can't be shortened by an event.
+        if (m.idleUntil > SystemClock.elapsedRealtime()) { evUnneeded.incrementAndGet(); return }
+        if (pending.compareAndSet(false, true)) {         // debounce: at most one evaluation queued
+            handler.removeCallbacks(evalRunnable)
+            handler.postDelayed(evalRunnable, cfg.eventDebounce)
+        } else evUnneeded.incrementAndGet()
     }
 
     override fun onInterrupt() { Controller.stop("Accessibility was interrupted") }
@@ -394,6 +250,7 @@ class RepostCleanerService : AccessibilityService() {
         halt()
         instance = null
         Controller.stop("Accessibility service turned off")
+        thread.quitSafely()
         super.onDestroy()
     }
 
@@ -421,7 +278,7 @@ class RepostCleanerService : AccessibilityService() {
     }
 
     fun refreshOverlay() {
-        overlay?.text = Controller.removed.toString() + " confirmed • " + Controller.skipped + " unverified  |  STOP"
+        main.post { overlay?.text = Controller.removed.toString() + " confirmed • " + Controller.skipped + " unverified  |  STOP" }
     }
 
     private fun hideOverlay() {

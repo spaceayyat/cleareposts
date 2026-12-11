@@ -11,7 +11,12 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.7" }
-      - run: gradle assembleDebug
+      - name: Unit tests
+        run: gradle --console=plain testDebugUnitTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: unit-test-reports, path: app/build/reports/tests/testDebugUnitTest }
+      - run: gradle --console=plain assembleDebug
       - run: cp app/build/outputs/apk/debug/app-debug.apk ClearReposts.apk
       - uses: actions/upload-artifact@v4
         with: { name: ClearReposts-debug-apk, path: ClearReposts.apk }

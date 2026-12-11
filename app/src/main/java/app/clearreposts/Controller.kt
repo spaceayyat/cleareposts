@@ -9,6 +9,7 @@ object Controller {
     @Volatile var skipped = 0
     @Volatile var status = "Ready"
     @Volatile var dump = ""
+    @Volatile var perf = ""
     @Volatile var listener: (() -> Unit)? = null
 
     fun start() {

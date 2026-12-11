@@ -25,6 +25,7 @@ class MainActivity : android.app.Activity() {
     private lateinit var statusView: TextView
     private lateinit var mainBtn: Button
     private lateinit var dumpView: TextView
+    private lateinit var perfView: TextView
     private lateinit var removeEdit: EditText
     private lateinit var shareEdit: EditText
     private val speedChips = mutableMapOf<Speed, TextView>()
@@ -151,6 +152,8 @@ class MainActivity : android.app.Activity() {
                 openTikTok()
             }
         }, row(height = dp(48), top = 8))
+        perfView = tv("", 11f, muted)
+        adv.addView(perfView, row(top = 10))
         adv.addView(dumpView)
         root.addView(tv("Advanced detection settings", 14f, muted, true).apply {
             gravity = Gravity.CENTER
@@ -219,6 +222,7 @@ class MainActivity : android.app.Activity() {
         mainBtn.text = if (Controller.running) "Cancel scanning" else "Start clearing"
         mainBtn.background = rounded(if (Controller.running) danger else accent, 28)
         if (::dumpView.isInitialized) dumpView.text = Controller.dump
+        if (::perfView.isInitialized) perfView.text = Controller.perf
     }
 
     private fun tiktokIntent(): Intent? =
