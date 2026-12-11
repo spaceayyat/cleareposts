@@ -142,6 +142,7 @@ class MainActivity : android.app.Activity() {
         adv.addView(removeEdit)
         adv.addView(tv("Share labels", 12f, muted))
         adv.addView(shareEdit)
+        dumpView = tv("", 10f, muted).apply { setTextIsSelectable(true); typeface = Typeface.MONOSPACE }
         adv.addView(btn("Capture TikTok controls in 6 seconds", surface) {
             val service = RepostCleanerService.instance
             if (service == null) Controller.update("Enable the service first")
