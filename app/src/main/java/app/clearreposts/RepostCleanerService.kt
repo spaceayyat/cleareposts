@@ -91,7 +91,7 @@ class RepostCleanerService : AccessibilityService() {
             Controller.update("TikTok connected — turbo scanning")
         }
         val signature = contentSignature(root)
-        if (hasSuccessMessage(root)) {
+        if (current in setOf(Step.VERIFY_ACTION, Step.VERIFY_SHARE, Step.VERIFY_RESULT) && hasSuccessMessage(root)) {
             completeRemoval(signature)
             return speed.settle
         }
@@ -201,20 +201,22 @@ class RepostCleanerService : AccessibilityService() {
         }
     }
 
-    private fun completeRemoval(signature: String?) {
+    private fun completeRemoval(signature: String?): Long {
         Controller.removed++
         Controller.processed++
         retryCount = 0
         Controller.update("Removal confirmed — moving to the next repost")
         scheduleNext(signature)
+        return speed.settle
     }
 
-    private fun finishUnverified(signature: String?, reason: String) {
+    private fun finishUnverified(signature: String?, reason: String): Long {
         Controller.skipped++
         Controller.processed++
         retryCount = 0
         Controller.update("$reason — not counted as removed")
         scheduleNext(signature)
+        return speed.settle
     }
 
     private fun skipAndAdvance(signature: String?, reason: String): Long {
