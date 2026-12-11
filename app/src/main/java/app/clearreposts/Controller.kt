@@ -2,7 +2,6 @@ package app.clearreposts
 
 import android.content.Context
 
-/** Shared state between the activity and the accessibility service. */
 object Controller {
     @Volatile var running = false
     @Volatile var removed = 0
@@ -17,7 +16,7 @@ object Controller {
         processed = 0
         skipped = 0
         running = true
-        update("Starting scanner…")
+        update("Starting turbo scanner…")
         RepostCleanerService.instance?.kick()
     }
 
@@ -34,14 +33,21 @@ object Controller {
     }
 }
 
-/** Polling intervals and timeouts. The scanner reacts immediately when controls appear. */
-enum class Speed(val label: String, val poll: Long, val sheetTimeout: Long, val settle: Long) {
-    SAFE("Safe", 130L, 2800L, 1100L),
-    FAST("Fast", 65L, 2100L, 700L),
-    TURBO("Turbo", 45L, 1700L, 520L)
+enum class Speed(
+    val label: String,
+    val poll: Long,
+    val shareTimeout: Long,
+    val menuTimeout: Long,
+    val actionWait: Long,
+    val verifyTimeout: Long,
+    val settle: Long,
+    val eventDebounce: Long
+) {
+    SAFE("Safe", 100L, 2600L, 2200L, 950L, 2000L, 900L, 90L),
+    FAST("Fast", 55L, 1900L, 1600L, 700L, 1500L, 560L, 55L),
+    TURBO("Turbo", 35L, 1500L, 1250L, 480L, 1100L, 390L, 35L)
 }
 
-/** Saved user preferences. */
 object Prefs {
     private const val FILE = "labels"
     const val DEF_REMOVE = "remove repost,undo repost,unrepost,supprimer le repost,retirer le repost,إزالة إعادة النشر"
@@ -60,5 +66,5 @@ object Prefs {
     }
 
     fun speed(context: Context): Speed =
-        Speed.values().firstOrNull { it.name == raw(context, "speed", "") } ?: Speed.FAST
+        Speed.values().firstOrNull { it.name == raw(context, "speed", "TURBO") } ?: Speed.TURBO
 }
