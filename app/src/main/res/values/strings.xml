@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ClearReposts</string>
+    <string name="service_description">Lets ClearReposts tap TikTok\'s Share and Remove repost buttons for you while a clearing run is active. It only reads TikTok\'s screen and never sends data anywhere.</string>
+</resources>
