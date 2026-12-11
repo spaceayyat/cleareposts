@@ -374,7 +374,7 @@ class RepostCleanerService : AccessibilityService() {
         Controller.update("Switch to TikTok — capturing visible controls in 6 seconds…")
         handler.postDelayed({
             val root = rootInActiveWindow
-            val out = StringBuilder("package=" + root?.packageName + "\\n")
+            val out = StringBuilder("package=" + root?.packageName + "\n")
             if (root != null) dumpTree(root, out, 0)
             Controller.dump = out.toString()
             Controller.update("Screen captured — return to ClearReposts")
@@ -392,7 +392,7 @@ class RepostCleanerService : AccessibilityService() {
                 .append(" desc=").append(desc)
                 .append(" id=").append(node.viewIdResourceName)
                 .append(" bounds=").append(Rect().also(node::getBoundsInScreen))
-                .append('\\n')
+                .append('\n')
         }
         for (i in 0 until node.childCount) node.getChild(i)?.let { dumpTree(it, out, depth + 1) }
     }
