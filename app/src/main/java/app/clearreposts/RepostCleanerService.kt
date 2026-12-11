@@ -18,10 +18,10 @@ import android.widget.TextView
 import java.util.ArrayDeque
 import java.util.Locale
 
-/** Fast, event-driven scanner. A dismissed menu alone is never proof of removal. */
+/** Fast, sequential scanner: open Share, tap Remove repost, confirm if prompted, then advance. */
 class RepostCleanerService : AccessibilityService() {
     companion object { @Volatile var instance: RepostCleanerService? = null }
-    private enum class Step { FIND_SHARE, FIND_REMOVE, VERIFY_ACTION, VERIFY_SHARE, VERIFY_RESULT, WAIT_NEXT }
+    private enum class Step { FIND_SHARE, FIND_REMOVE, APPLY_REMOVE, WAIT_NEXT }
     private enum class Target { SHARE, REMOVE }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -83,7 +83,7 @@ class RepostCleanerService : AccessibilityService() {
         val root = rootInActiveWindow
         if (root == null || root.packageName?.toString()?.let { it in tiktok } != true) {
             if (Controller.status != "Waiting for TikTok…") Controller.update("Waiting for TikTok…")
-            return 300L
+            return 250L
         }
         val packageName = root.packageName?.toString().orEmpty()
         if (packageName != lastPackage) {
@@ -91,106 +91,63 @@ class RepostCleanerService : AccessibilityService() {
             Controller.update("TikTok connected — turbo scanning")
         }
         val signature = contentSignature(root)
-        if (current in setOf(Step.VERIFY_ACTION, Step.VERIFY_SHARE, Step.VERIFY_RESULT) && hasSuccessMessage(root)) {
-            completeRemoval(signature)
-            return speed.settle
-        }
 
         return when (current) {
             Step.FIND_SHARE -> {
                 val share = findTarget(root, shareLabels.ifEmpty { shareTerms }, Target.SHARE)
                 if (share != null) {
-                    retryCount = 0
-                    confirmationHandled = false
                     if (clickNode(share)) {
                         go(Step.FIND_REMOVE)
-                        Controller.update("Share opened — finding Remove repost")
+                        Controller.update("Share opened")
                         speed.poll
-                    } else skipAndAdvance(signature, "Share couldn't be activated")
+                    } else skipAndAdvance(signature, "Couldn't tap Share")
                 } else if (waited() > speed.shareTimeout) {
-                    skipAndAdvance(signature, "Share control not found on this video")
+                    skipAndAdvance(signature, "Share control not found")
                 } else speed.poll
             }
             Step.FIND_REMOVE -> {
                 val remove = findTarget(root, removeLabels.ifEmpty { removeTerms }, Target.REMOVE)
                 if (remove != null) {
                     if (clickNode(remove)) {
-                        go(Step.VERIFY_ACTION)
-                        Controller.update("Removal tapped — verifying with TikTok")
+                        confirmationHandled = false
+                        go(Step.APPLY_REMOVE)
+                        Controller.update("Remove repost tapped")
                         speed.poll
-                    } else if (waited() > 700L) finishUnverified(signature, "Remove repost couldn't be activated")
-                    else speed.poll
+                    } else if (waited() > 350L) {
+                        closeMenuAndAdvance(signature, "Couldn't activate Remove repost")
+                    } else speed.poll
                 } else if (waited() > speed.menuTimeout) {
-                    finishUnverified(signature, "Remove repost wasn't available")
+                    closeMenuAndAdvance(signature, "Remove repost wasn't found")
                 } else speed.poll
             }
-            Step.VERIFY_ACTION -> {
+            Step.APPLY_REMOVE -> {
                 if (hasConfirmation(root)) {
                     if (!confirmationHandled) {
                         val confirm = findConfirmation(root)
                         if (confirm != null && clickNode(confirm)) {
                             confirmationHandled = true
-                            go(Step.VERIFY_ACTION)
-                            Controller.update("Confirmation accepted — checking result")
+                            go(Step.APPLY_REMOVE)
+                            Controller.update("Removal confirmed — moving on")
                             return speed.poll
                         }
-                    }
-                    if (waited() > speed.verifyTimeout) finishUnverified(signature, "Confirmation couldn't be completed")
-                    else speed.poll
-                } else {
-                    val removeStillVisible = findTarget(root, removeLabels.ifEmpty { removeTerms }, Target.REMOVE) != null
-                    if (removeStillVisible && waited() > speed.actionWait) {
-                        if (retryCount == 0) {
-                            retryCount++
-                            findTarget(root, removeLabels.ifEmpty { removeTerms }, Target.REMOVE)?.let(::clickNode)
-                            go(Step.VERIFY_ACTION)
-                            Controller.update("Action still visible — retrying once")
-                            speed.poll
-                        } else finishUnverified(signature, "TikTok still shows Remove repost")
-                    } else if (!removeStillVisible && waited() > speed.actionWait) {
-                        go(Step.VERIFY_SHARE)
-                        Controller.update("Checking the repost state")
-                        speed.poll
+                        if (waited() > speed.verifyTimeout) {
+                            closeMenuAndAdvance(signature, "Couldn't activate the confirmation")
+                        } else speed.poll
+                    } else if (waited() > 220L) {
+                        completeRemoval(signature)
                     } else speed.poll
-                }
-            }
-            Step.VERIFY_SHARE -> {
-                val share = findTarget(root, shareLabels.ifEmpty { shareTerms }, Target.SHARE)
-                if (share != null && waited() > 120L) {
-                    if (clickNode(share)) {
-                        go(Step.VERIFY_RESULT)
-                        Controller.update("Reopening Share to confirm removal")
-                        speed.poll
-                    } else if (waited() > speed.verifyTimeout) finishUnverified(signature, "Couldn't verify the repost state")
-                    else speed.poll
-                } else if (waited() > speed.verifyTimeout) finishUnverified(signature, "Couldn't reopen Share to verify")
-                else speed.poll
-            }
-            Step.VERIFY_RESULT -> {
-                val removeStillVisible = findTarget(root, removeLabels.ifEmpty { removeTerms }, Target.REMOVE) != null
-                val repostVisible = findRepostAction(root)
-                when {
-                    removeStillVisible && retryCount == 0 -> {
-                        retryCount++
-                        findTarget(root, removeLabels.ifEmpty { removeTerms }, Target.REMOVE)?.let(::clickNode)
-                        go(Step.VERIFY_ACTION)
-                        Controller.update("Repost is still active — retrying removal")
-                        speed.poll
-                    }
-                    removeStillVisible -> finishUnverified(signature, "TikTok still lists this as reposted")
-                    repostVisible -> completeRemoval(signature)
-                    waited() > speed.verifyTimeout -> finishUnverified(signature, "TikTok didn't expose a clear verification result")
-                    else -> speed.poll
-                }
+                } else if (waited() > speed.actionWait) {
+                    completeRemoval(signature)
+                } else speed.poll
             }
             Step.WAIT_NEXT -> {
                 if (waited() < speed.settle) return speed.poll
                 val previous = beforeSwipeSignature
                 if (previous != null && signature != null && previous == signature) {
                     unchangedSwipes++
-                    Controller.update("Checking list end ($unchangedSwipes/3 unchanged swipes)")
+                    Controller.update("Waiting for the next video ($unchangedSwipes/3)")
                     if (unchangedSwipes >= 3) {
-                        Controller.stop("Reached the apparent end. " + Controller.removed + " confirmed removed; " + Controller.skipped + " unverified.")
+                        Controller.stop("No new video detected. " + Controller.removed + " repost actions completed; " + Controller.skipped + " skipped.")
                         return 0L
                     }
                 } else if (signature != null && signature != previous) unchangedSwipes = 0
@@ -204,32 +161,28 @@ class RepostCleanerService : AccessibilityService() {
         Controller.removed++
         Controller.processed++
         retryCount = 0
-        Controller.update("Removal confirmed — moving to the next repost")
+        Controller.update("Repost action completed — next video")
         scheduleNext(signature)
         return speed.settle
     }
 
-    private fun finishUnverified(signature: String?, reason: String): Long {
-        if (current == Step.FIND_REMOVE || current == Step.VERIFY_ACTION || current == Step.VERIFY_RESULT) {
-            performGlobalAction(GLOBAL_ACTION_BACK)
-        }
+    private fun closeMenuAndAdvance(signature: String?, reason: String): Long {
+        performGlobalAction(GLOBAL_ACTION_BACK)
         Controller.skipped++
         Controller.processed++
         retryCount = 0
-        Controller.update("$reason — not counted as removed")
+        Controller.update("$reason — skipping this video")
         scheduleNext(signature)
         return speed.settle
     }
 
-    private fun skipAndAdvance(signature: String?, reason: String): Long {
-        finishUnverified(signature, reason)
-        return speed.settle
-    }
+    private fun skipAndAdvance(signature: String?, reason: String): Long =
+        closeMenuAndAdvance(signature, reason)
 
     private fun scheduleNext(signature: String?) {
         beforeSwipeSignature = signature
         go(Step.WAIT_NEXT)
-        handler.postDelayed({ swipeNext() }, 120L)
+        handler.postDelayed({ swipeNext() }, 180L)
     }
 
     private fun findTarget(root: AccessibilityNodeInfo, customLabels: List<String>, target: Target): AccessibilityNodeInfo? {
@@ -244,8 +197,7 @@ class RepostCleanerService : AccessibilityService() {
                 val desc = normalize(node.contentDescription?.toString().orEmpty())
                 val id = normalize(node.viewIdResourceName.orEmpty())
                 val labelMatch = labels.any { term ->
-                    text == term || desc == term || desc.startsWith("$term ") ||
-                        (target == Target.REMOVE && (text.contains(term) || desc.contains(term)))
+                    text == term || desc == term || desc.startsWith("$term ")
                 }
                 val idMatch = when (target) {
                     Target.SHARE -> id.contains("share")
