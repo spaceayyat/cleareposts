@@ -113,7 +113,7 @@ class MainActivity : android.app.Activity() {
         }
         root.addView(speeds, row(top = 24))
         root.addView(
-            tv("Fast is the default. Safe waits longer for slow devices; Turbo checks more often but may miss animations.", 12f, muted)
+            tv("Turbo reacts to TikTok screen events and verifies removals. Switch to Fast or Safe if your phone struggles to keep up.", 12f, muted)
                 .apply { gravity = Gravity.CENTER },
             row(top = 8)
         )
