@@ -113,7 +113,7 @@ class MainActivity : android.app.Activity() {
         }
         root.addView(speeds, row(top = 24))
         root.addView(
-            tv("Turbo reacts to TikTok screen events and verifies removals. Switch to Fast or Safe if your phone struggles to keep up.", 12f, muted)
+            tv("Turbo uses a quick tap-confirm-scroll sequence. Switch to Fast or Safe if your phone struggles to keep up.", 12f, muted)
                 .apply { gravity = Gravity.CENTER },
             row(top = 8)
         )
@@ -126,7 +126,7 @@ class MainActivity : android.app.Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         guide.addView(tv("Where to start", 15f, white, true))
-        guide.addView(tv("1. Open TikTok → Profile → Reposts.\n2. Open the first repost so the video fills the screen.\n3. Return here and tap Start clearing.\n\nThe scanner looks for Share, opens its menu, finds Remove repost, verifies the action, then swipes to the next video.", 13f, muted), row(top = 8))
+        guide.addView(tv("1. Open TikTok → Profile → Reposts.\n2. Open the first repost so the video fills the screen.\n3. Return here and tap Start clearing.\n\nThe scanner opens Share, taps Remove repost, accepts a confirmation if TikTok shows one, then quickly swipes to the next video.", 13f, muted), row(top = 8))
         root.addView(guide, row(top = 18))
 
         val adv = column().apply { visibility = View.GONE }
