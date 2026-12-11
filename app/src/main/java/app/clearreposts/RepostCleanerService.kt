@@ -115,7 +115,7 @@ class RepostCleanerService : AccessibilityService() {
 
     private fun step(): Long {
         val root = rootInActiveWindow
-        if (root == null || root.packageName?.toString() !in tiktok) {
+        if (root == null || root.packageName?.toString()?.let { it in tiktok } != true) {
             if (Controller.status != "Waiting for TikTok…") Controller.update("Waiting for TikTok…")
             return 600L
         }
@@ -395,7 +395,7 @@ class RepostCleanerService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Accessibility events are used as a wake-up signal by Android; the
         // bounded polling loop still handles apps that emit sparse events.
-        if (event?.packageName?.toString() in tiktok && Controller.running &&
+        if (event?.packageName?.toString()?.let { it in tiktok } == true && Controller.running &&
             current == Step.FIND_SHARE && waited() > 500L
         ) {
             handler.removeCallbacks(tick)
